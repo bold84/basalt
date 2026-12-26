@@ -14,6 +14,7 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -512,32 +513,6 @@ void test_idx_topk_mixed_depth(cudaStream_t st) {
     }
 }
 
-// The select over deep score rows (all of its launches together), scores as a score call leaves them.
-void bench_idx_topk_depth(cudaStream_t st) {
-    constexpr int kTop = 2048, kMaxRows = 4; constexpr int64_t kMaxDepth = 500000;
-    std::vector<float> tailed((size_t) kMaxRows * kMaxDepth), negative(tailed.size());
-    std::mt19937 rng(802); std::lognormal_distribution<float> skew(0.0f, 0.7f); const char* kinds[] = {"uniform", "tailed", "few positive", "within 1%", "zeros"};
-    for (size_t i = 0; i < tailed.size(); ++i) { tailed[i] = skew(rng); negative[i] = 0.1f - skew(rng); }
-    float* d_all[] = {dev(rnd(tailed.size(), -10.f, 10.f, 801)), dev(tailed), dev(negative), dev(rnd(tailed.size(), -1.01f, -1.f, 803)), zeros<float>(tailed.size())};
-    int32_t* d_sel = zeros<int32_t>((size_t) kMaxRows * kTop);
-    void* d_scr = zeros<uint8_t>(std::max<size_t>(idx_topk_scratch_bytes(kMaxRows, kTop, kMaxDepth), 256));
-    cudaEvent_t ev0 = nullptr, ev1 = nullptr; ck(cudaEventCreate(&ev0), "ev0"); ck(cudaEventCreate(&ev1), "ev1");
-    for (int kind : {0, 1, 2, 3, 4}) for (int64_t depth : {40000, 80000, 150000, 240000, 300000, 500000}) for (int rows : {1, 2, 4}) {
-        int32_t* d_pos = dev(std::vector<int32_t>((size_t) rows, (int32_t) (depth - 1))); std::vector<float> t_us;
-        for (int i = 0; i < 33; ++i) {
-            ck(cudaEventRecord(ev0, st), "ev0"); idx_topk(d_all[kind], kMaxDepth, d_pos, rows, kTop, depth, d_sel, d_scr, st);
-            ck(cudaEventRecord(ev1, st), "ev1"); ck(cudaEventSynchronize(ev1), "sync");
-            float ms = 0.f; ck(cudaEventElapsedTime(&ms, ev0, ev1), "elapsed");
-            if (i >= 3) t_us.push_back(ms * 1000.f);
-        }
-        std::sort(t_us.begin(), t_us.end());
-        std::printf("BENCH idx_topk %-12s depth=%-6lld rows=%d  %8.2f us median of 30\n", kinds[kind], (long long) depth, rows, t_us[t_us.size() / 2]);
-        cudaFree(d_pos);
-    }
-    cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaFree(d_sel); cudaFree(d_scr);
-    for (float* p : d_all) cudaFree(p);
-}
-
 void test_attend_and_q8_parity(cudaStream_t st) {
     constexpr int kHeads = 16, kTop = 2048;
     const int64_t n_keys = 4096;
@@ -968,6 +943,7 @@ void test_attend_stress(cudaStream_t st) {
 
 #include "sdsa_parity_panels.inc"
 #include "sdsa_parity_tiny.inc"
+#include "sdsa_parity_segs.inc"
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -985,10 +961,13 @@ int main(int argc, char** argv) {
     else if (panels_only) { test_idx_panels_parity(st); test_idx_panel_select(st, do_bench); bench_idx_panels(st); }
     else if (panels_bench) bench_idx_panels(st);
     else if (wide_only) test_idx_scores_wide(st, do_bench);
-    else if (topk_only) { test_idx_topk_parity(st); test_idx_topk_mixed_depth(st); if (do_bench) bench_idx_topk_depth(st); }
-    else {
+    else if (topk_only) {
+        test_idx_selection(st, do_bench);
+        if (do_bench) bench_idx_topk_depth(st);
+    } else {
         test_idx_scores_parity(st); test_idx_scores_depth(st, do_bench); test_idx_scores_wide(st, do_bench);
-        test_idx_panels_parity(st); test_idx_panel_select(st, do_bench); test_idx_topk_parity(st); test_idx_topk_mixed_depth(st);
+        test_idx_panels_parity(st); test_idx_panel_select(st, do_bench);
+        test_idx_selection(st, do_bench);
         test_attend_and_q8_parity(st); test_attend_h8_parity(st); test_attend_stress(st);
         test_attend_tiny_weights(st);
         if (do_bench) { run_microbenches(st); bench_idx_topk_depth(st); bench_idx_panels(st); }
